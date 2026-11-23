@@ -138,27 +138,38 @@ def application_ping_roles(guild: discord.Guild, bot: "ApprovalVoiceBot") -> lis
             if (role := guild.get_role(role_id)) is not None and not role.is_default()]
 
 
-async def prepare_application_channel(guild: discord.Guild, settings, bot_member: discord.Member):
+def application_review_roles(guild: discord.Guild, bot: "ApprovalVoiceBot") -> list[discord.Role]:
+    """Authorized application reviewers (not the roles only pinged in notifications)."""
+    return [role for role_id in bot.db.application_review_role_ids(guild.id)
+            if (role := guild.get_role(role_id)) is not None and not role.is_default()]
+
+
+async def prepare_application_channel(guild: discord.Guild, settings, bot_member: discord.Member,
+                                      reviewer_roles: list[discord.Role] | None = None):
     """Upgrade old #подать-заявку permissions for PRIVATE application threads.
 
     Manage Threads lets staff see all private threads. Ordinary users can see
     the application panel, but must not create threads or see other applications.
     """
     channel = guild.get_channel(settings["application_channel_id"])
-    moderator = guild.get_role(settings["moderator_role_id"])
-    if not isinstance(channel, discord.TextChannel) or moderator is None:
-        raise RuntimeError("Канал «подать-заявку» или роль модератора не найдены.")
+    if not isinstance(channel, discord.TextChannel):
+        raise RuntimeError("Канал «подать-заявку» не найден.")
+    if reviewer_roles is None:
+        reviewer_roles = application_review_roles(guild, bot)
+    if not reviewer_roles:
+        raise RuntimeError("Нет доступных ролей для рассмотрения заявок.")
     bot_ow = channel.overwrites_for(bot_member)
     bot_ow.update(view_channel=True, send_messages=True, read_message_history=True,
                   create_private_threads=True, send_messages_in_threads=True,
                   manage_threads=True, manage_messages=True, embed_links=True, attach_files=True)
     await channel.set_permissions(bot_member, overwrite=bot_ow,
                                   reason="DYNASTY: доступ бота к приватным веткам")
-    mod_ow = channel.overwrites_for(moderator)
-    mod_ow.update(view_channel=True, read_message_history=True,
-                  manage_threads=True, send_messages_in_threads=True)
-    await channel.set_permissions(moderator, overwrite=mod_ow,
-                                  reason="DYNASTY: модерация приватных веток")
+    for reviewer_role in reviewer_roles:
+        review_ow = channel.overwrites_for(reviewer_role)
+        review_ow.update(view_channel=True, read_message_history=True,
+                         manage_threads=True, send_messages_in_threads=True)
+        await channel.set_permissions(reviewer_role, overwrite=review_ow,
+                                      reason="DYNASTY: доступ к приватным заявкам")
     everyone_ow = channel.overwrites_for(guild.default_role)
     everyone_ow.update(view_channel=True, send_messages=False, read_message_history=True,
                        create_public_threads=False, create_private_threads=False,
@@ -502,10 +513,10 @@ class ReviewView(discord.ui.View):
         if settings is None or entry is None or interaction.channel_id != entry["thread_id"]:
             await say(interaction, "Заявка не найдена или уже удалена.")
             return None
-        moderator_role = guild.get_role(settings["moderator_role_id"])
+        reviewer_role_ids = set(self.bot.db.application_review_role_ids(guild.id))
         if not (interaction.user.guild_permissions.administrator or
-                (moderator_role is not None and moderator_role in interaction.user.roles)):
-            await say(interaction, "Рассматривать заявки могут только модераторы.")
+                any(role.id in reviewer_role_ids for role in interaction.user.roles)):
+            await say(interaction, "Рассматривать заявки могут только назначенные роли администрации.")
             return None
         return guild, settings, entry
 
@@ -1217,10 +1228,15 @@ def config_overview(bot: "ApprovalVoiceBot", guild: discord.Guild) -> str:
         c = guild.get_channel(cfg[key]) if cfg[key] else None
         return c.mention if c else "⚠️ канал отсутствует"
     pings = bot.db.application_ping_role_ids(guild.id)
+    reviewers = application_review_roles(guild, bot)
+    reviewer_summary = ", ".join(role.mention for role in reviewers[:8]) or "⚠️ не назначены"
+    if len(reviewers) > 8:
+        reviewer_summary += f" и ещё {len(reviewers)-8}"
     return ("🛠️ **DYNASTY • Меню администратора**\n"
             f"**Crime:** {role_name('crime_role_id')} | **State:** {role_name('state_role_id')}\n"
             f"**Общая роль:** {role_name('common_role_id')}\n"
-            f"**Модераторы:** {role_name('moderator_role_id')} | **Теги:** {len(pings)}/50\n"
+            f"**Рассматривают заявки ({len(reviewers)}/25):** {reviewer_summary}\n"
+            f"**Теги уведомлений:** {len(pings)}/50\n"
             f"**Канал обзвона:** {channel_name('call_channel_id')}\n"
             f"**Заявки:** {channel_name('application_channel_id')}\n"
             f"**Пульт комнат:** {channel_name('control_channel_id')}\n"
@@ -1273,7 +1289,7 @@ class AdminRolesView(AdminOnlyView):
         self.chosen: dict[str, discord.Role] = {}
         self.title = {
             "initial": "Первичная настройка (создание каналов)",
-            "directions": "Роли Crime / State", "moderator": "Роль модераторов",
+            "directions": "Роли Crime / State",
             "common": "Общая обязательная роль",
         }[mode]
         super().__init__(bot, user_id)
@@ -1282,7 +1298,6 @@ class AdminRolesView(AdminOnlyView):
                         ("moderator", "Выберите роль модераторов"),
                         ("common", "Выберите общую роль")],
             "directions": [("crime", "Выберите роль Crime"), ("state", "Выберите роль State")],
-            "moderator": [("moderator", "Выберите роль модераторов")],
             "common": [("common", "Выберите общую роль")],
         }[mode]
         for index, (key, label) in enumerate(fields):
@@ -1292,7 +1307,7 @@ class AdminRolesView(AdminOnlyView):
     async def save(self, interaction: discord.Interaction, _: discord.ui.Button):
         guild = interaction.guild
         required = {"initial": {"crime", "state", "moderator", "common"},
-                    "directions": {"crime", "state"}, "moderator": {"moderator"},
+                    "directions": {"crime", "state"},
                     "common": {"common"}}[self.mode]
         if not required.issubset(self.chosen):
             return await say(interaction, "❌ Выберите все роли, затем нажмите «Сохранить».")
@@ -1314,37 +1329,90 @@ class AdminRolesView(AdminOnlyView):
             return await set_application_roles.callback(interaction, roles["crime"], roles["state"])
         if self.mode == "common":
             return await set_application_common_role.callback(interaction, roles["common"])
-        new_role = roles["moderator"]
-        if new_role.id == cfg["moderator_role_id"]:
-            return await say(interaction, "Эта роль уже назначена модераторской.")
-        if new_role.id in (cfg["crime_role_id"], cfg["state_role_id"], cfg["common_role_id"]):
-            return await say(interaction, "Роль модераторов должна отличаться от ролей кандидатов.")
-        old_role = guild.get_role(cfg["moderator_role_id"])
+
+
+class MenuReviewerSelect(discord.ui.RoleSelect):
+    def __init__(self):
+        super().__init__(placeholder="Выберите роли для рассмотрения заявок (до 25)",
+                         min_values=1, max_values=25, row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        parent: AdminReviewersView = self.view
+        parent.selected = [role.id for role in self.values if not role.is_default()]
+        names = ", ".join(role.name for role in self.values[:8])
+        if len(self.values) > 8:
+            names += f" и ещё {len(self.values)-8}"
+        await interaction.response.edit_message(
+            content=(f"🛡️ **Рассмотрение заявок**\nВыбрано: {names}.\n"
+                     "Нажмите «Сохранить роли», чтобы заменить старый набор. "
+                     "Отдельный список тегов заявок не изменится."),
+            view=parent,
+        )
+
+
+class AdminReviewersView(AdminOnlyView):
+    """Replace role access for ALL review buttons and relevant private channels."""
+    def __init__(self, bot: "ApprovalVoiceBot", user_id: int):
+        super().__init__(bot, user_id)
+        self.selected: list[int] = []
+        self.add_item(MenuReviewerSelect())
+
+    @discord.ui.button(label="💾 Сохранить роли", style=discord.ButtonStyle.success, row=1)
+    async def save(self, interaction: discord.Interaction, _: discord.ui.Button):
+        guild = interaction.guild
+        settings = self.bot.db.config(guild.id)
+        if settings is None:
+            return await say(interaction, "Сначала выполните первичную настройку через /menu.")
+        if not self.selected:
+            return await say(interaction, "Выберите хотя бы одну роль в списке выше.")
+        selected_roles = [guild.get_role(role_id) for role_id in self.selected]
+        if any(role is None or role.is_default() for role in selected_roles):
+            return await say(interaction, "Одна из выбранных ролей удалена или недоступна.")
+        old_ids = set(self.bot.db.application_review_role_ids(guild.id))
+        new_ids = set(self.selected)
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            # Save first so prepare_application_channel applies overwrites to the NEW role.
-            self.bot.db.set_moderator_role(guild.id, new_role.id)
-            cfg = self.bot.db.config(guild.id)
             me = guild.me or await guild.fetch_member(self.bot.user.id)
-            await prepare_application_channel(guild, cfg, me)
-            for key in ("log_channel_id", "voice_log_channel_id", "control_channel_id"):
-                channel = guild.get_channel(cfg[key]) if cfg[key] else None
-                if isinstance(channel, discord.TextChannel):
-                    new_ow = channel.overwrites_for(new_role)
-                    new_ow.update(view_channel=True, send_messages=True, read_message_history=True)
-                    await channel.set_permissions(new_role, overwrite=new_ow,
-                                                  reason="Обновление роли модератора DYNASTY")
-            if old_role:
-                for key in ("application_channel_id", "log_channel_id",
-                            "voice_log_channel_id", "control_channel_id"):
-                    channel = guild.get_channel(cfg[key]) if cfg[key] else None
-                    if isinstance(channel, discord.TextChannel):
-                        await channel.set_permissions(old_role, overwrite=None,
-                                                      reason="Удаление старого доступа модераторов DYNASTY")
-        except (discord.HTTPException, sqlite3.Error, RuntimeError) as exc:
-            LOG.exception("Could not fully change moderator role")
-            return await say(interaction, f"⚠️ Роль сохранена, но доступы обновлены не полностью: {exc}")
-        await say(interaction, f"✅ Роль модераторов изменена на {new_role.mention}.")
+            # Adjust channel access BEFORE granting the buttons' authorization in SQLite.
+            # On error, the old DB rights are preserved and a retry is possible.
+            await prepare_application_channel(guild, settings, me, selected_roles)
+            log_channel = guild.get_channel(settings["log_channel_id"])
+            if isinstance(log_channel, discord.TextChannel):
+                for role in selected_roles:
+                    ow = log_channel.overwrites_for(role)
+                    ow.update(view_channel=True, send_messages=True, read_message_history=True)
+                    await log_channel.set_permissions(role, overwrite=ow,
+                                                      reason="DYNASTY: журнал рассматриваемых заявок")
+            for old_id in old_ids - new_ids:
+                old_role = guild.get_role(old_id)
+                if old_role is None:
+                    continue
+                for ch in (guild.get_channel(settings["application_channel_id"]), log_channel):
+                    if not isinstance(ch, discord.TextChannel) or old_role not in ch.overwrites:
+                        continue
+                    # Only undo permission flags supplied by the reviewer module.
+                    # Preserve unrelated channel overwrites configured by the owner.
+                    ow = ch.overwrites_for(old_role)
+                    if ch.id == settings["application_channel_id"]:
+                        ow.update(view_channel=None, read_message_history=None,
+                                  manage_threads=None, send_messages_in_threads=None)
+                    else:
+                        ow.update(view_channel=None, read_message_history=None, send_messages=None)
+                    await ch.set_permissions(old_role, overwrite=None if ow.is_empty() else ow,
+                                             reason="DYNASTY: удалён доступ к рассмотрению заявок")
+            self.bot.db.set_application_review_roles(guild.id, self.selected)
+        except (discord.HTTPException, sqlite3.Error, RuntimeError, ValueError) as exc:
+            LOG.exception("Could not change application reviewers")
+            return await say(interaction, f"❌ Не удалось обновить доступ: {exc}. Старый список прав в БД сохранён.")
+        roles_text = ", ".join(role.mention for role in selected_roles[:8])
+        if len(selected_roles) > 8:
+            roles_text += f" и ещё {len(selected_roles)-8}"
+        await interaction.followup.send(
+            f"✅ Рассмотрение заявок разрешено {len(selected_roles)} ролям: {roles_text}.\n"
+            "Эти роли видят приватные ветки и журнал заявок. Администраторы имеют доступ всегда.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
 class MenuChannelSelect(discord.ui.ChannelSelect):
@@ -1568,7 +1636,7 @@ async def publish_single_component(bot: "ApprovalVoiceBot", guild: discord.Guild
             category = await ensure_application_category(bot, guild)
             channel = await guild.create_text_channel(
                 "подать-заявку", category=category,
-                overwrites=public_panel_permissions(guild, me, moderator),
+                overwrites=public_panel_permissions(guild, me, None),
                 reason="Восстановление канала заявок",
             )
             bot.db.update_channel_ids(guild.id, application_channel_id=channel.id,
@@ -1606,10 +1674,16 @@ async def publish_single_component(bot: "ApprovalVoiceBot", guild: discord.Guild
             category = await ensure_application_category(bot, guild)
             channel = await guild.create_text_channel(
                 "журнал-заявок", category=category,
-                overwrites=staff_permissions(guild, me, moderator),
+                overwrites=staff_permissions(guild, me, None),
                 reason="Восстановление журнала заявок",
             )
             bot.db.update_channel_ids(guild.id, log_channel_id=channel.id)
+        # Restored logs must be available to all currently authorized reviewers.
+        for reviewer in application_review_roles(guild, bot):
+            ow = channel.overwrites_for(reviewer)
+            ow.update(view_channel=True, send_messages=True, read_message_history=True)
+            await channel.set_permissions(reviewer, overwrite=ow,
+                                          reason="DYNASTY: доступ к журналу заявок")
         await channel.send(embed=discord.Embed(
             title="📋 Журнал заявок DYNASTY",
             description="Здесь фиксируются полные анкеты, решения и результаты обзвонов. "
@@ -1695,8 +1769,10 @@ class AdminHomeView(AdminOnlyView):
 
     @discord.ui.button(label="🛡️ Модераторы", style=discord.ButtonStyle.secondary, row=0)
     async def moderators(self, i: discord.Interaction, _: discord.ui.Button):
-        await self.switch(i, "Выберите роль, которая рассматривает заявки.",
-                          AdminRolesView(self.bot, self.user_id, "moderator"))
+        await self.switch(i, "🛡️ Выберите **несколько ролей**, которым можно принимать, "
+                          "отклонять и вызывать кандидатов на обзвон. Лимит — 25 ролей. "
+                          "При сохранении новый список полностью заменит предыдущий.",
+                          AdminReviewersView(self.bot, self.user_id))
 
     @discord.ui.button(label="📞 Канал обзвона", style=discord.ButtonStyle.secondary, row=1)
     async def call(self, i: discord.Interaction, _: discord.ui.Button):
@@ -1828,6 +1904,7 @@ async def setup_server(interaction: discord.Interaction, crime_role: discord.Rol
             "voice_category_id": voice_category.id,
             "voice_log_channel_id": voice_log_channel.id,
             "ping_role_ids": str(moderator_role.id),  # default notification on new servers
+            "review_role_ids": str(moderator_role.id),  # default review permission on new servers
             "common_role_id": common_role.id if common_role else None,
         })
         application_message = await publish_application_panel(bot, application_channel)

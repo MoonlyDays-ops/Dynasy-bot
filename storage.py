@@ -25,7 +25,8 @@ class Storage(FamilyStorageMixin):
                 control_channel_id INTEGER NOT NULL,
                 lobby_channel_id INTEGER NOT NULL,
                 voice_category_id INTEGER NOT NULL,
-                ping_role_ids TEXT NOT NULL DEFAULT ''
+                ping_role_ids TEXT NOT NULL DEFAULT '',
+                review_role_ids TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS applications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +67,9 @@ class Storage(FamilyStorageMixin):
                 "voice_log_channel_id": "INTEGER",
                 "application_panel_message_id": "INTEGER",
                 "voice_panel_message_id": "INTEGER",
+                # Separate from notification roles: these roles can REVIEW applications.
+                # Empty string means a legacy DB which still uses moderator_role_id.
+                "review_role_ids": "TEXT NOT NULL DEFAULT ''",
             },
             "applications": {
                 "game_nick": "TEXT",
@@ -149,6 +153,33 @@ class Storage(FamilyStorageMixin):
                 (role_id, guild_id),
             )
             if cursor.rowcount != 1:
+                raise ValueError("Сервер ещё не настроен")
+
+    def application_review_role_ids(self, guild_id: int) -> list[int]:
+        """Explicit reviewer roles, falling back to the old single moderator role.
+
+        Existing installations keep their review access until an administrator
+        configures a replacement set of roles through /menu.
+        """
+        cfg = self.config(guild_id)
+        if cfg is None:
+            return []
+        raw = cfg["review_role_ids"] if "review_role_ids" in cfg.keys() else ""
+        ids = [int(v) for v in raw.split(",") if v.isdigit()] if raw else []
+        return list(dict.fromkeys(ids)) if ids else [cfg["moderator_role_id"]]
+
+    def set_application_review_roles(self, guild_id: int, role_ids: list[int]):
+        """Store 1..25 reviewer roles. Notification roles are independent."""
+        if (not 1 <= len(role_ids) <= 25
+                or any(type(role_id) is not int or role_id <= 0 for role_id in role_ids)
+                or len(set(role_ids)) != len(role_ids)):
+            raise ValueError("Укажите от 1 до 25 разных корректных ролей")
+        with self.conn:
+            changed = self.conn.execute(
+                "UPDATE guild_config SET review_role_ids = ? WHERE guild_id = ?",
+                (",".join(str(role_id) for role_id in role_ids), guild_id),
+            )
+            if changed.rowcount != 1:
                 raise ValueError("Сервер ещё не настроен")
 
     def set_moderator_role(self, guild_id: int, role_id: int):
