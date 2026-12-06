@@ -201,7 +201,7 @@ class IssuerPicker(discord.ui.View):
 class WarnPanelView(discord.ui.View):
     def __init__(self,bot):
         super().__init__(timeout=None);self.bot=bot
-    @discord.ui.button(label="Подать отработку варна",style=discord.ButtonStyle.primary,
+    @discord.ui.button(label="Отработать варн",style=discord.ButtonStyle.primary,
                        custom_id="dynasty:warn:submit",emoji="📝")
     async def submit(self,i,_):
         if i.guild is None or not isinstance(i.user,discord.Member):
@@ -354,6 +354,53 @@ def warn_admin_embed(bot,guild):
     return e
 
 
+def warn_panel_embed() -> discord.Embed:
+    """Публичная инструкция по отработке игрового WARN в DYNASTY FAMILY."""
+    embed = discord.Embed(
+        title="⚠️ DYNASTY FAMILY • Как снять WARN",
+        description=(
+            "**Выберите ОДИН из трёх вариантов отработки варна.**\n"
+            "После выполнения нажмите кнопку **«Отработать варн»** под этим сообщением."
+        ),
+        color=discord.Color.from_rgb(232, 153, 43),
+    )
+    embed.add_field(
+        name="🩹 Вариант 1 — Бинты",
+        value="Закинуть на фаму **500 бинтов**.",
+        inline=False,
+    )
+    embed.add_field(
+        name="🛡️ Вариант 2 — Броня",
+        value="Закинуть на фаму **25 брони**.",
+        inline=False,
+    )
+    embed.add_field(
+        name="🎯 Вариант 3 — Мероприятия",
+        value=(
+            "Принять участие в **5 МП** из следующих видов:\n"
+            "**Цеха · Дроп · Поставка · Банк · Бизнес**"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="❗ Важно",
+        value="**Достаточно выполнить только ОДИН пункт на выбор**, а не все три.",
+        inline=False,
+    )
+    embed.add_field(
+        name="📸 Если WARN выдали за МП",
+        value=(
+            "Если вы **были на том МП, за которое вам выдали WARN**, "
+            "не нужно флудить сообщениями о снятии.\n"
+            "Просто заполните заявку через кнопку ниже и **прикрепите скриншот "
+            "вашего присутствия на МП**."
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="DYNASTY FAMILY • Majestic RP Miami | Решение принимает руководство семьи")
+    return embed
+
+
 class WarnAdminView(discord.ui.View):
     def __init__(self,bot,user_id,back_factory):
         super().__init__(timeout=600);self.bot=bot;self.user_id=user_id;self.back_factory=back_factory
@@ -389,12 +436,7 @@ class WarnAdminView(discord.ui.View):
         if not isinstance(channel,discord.TextChannel) or not isinstance(review,discord.TextChannel):
             return await respond(i,"Сначала укажите оба текстовых канала.")
         await i.response.defer(ephemeral=True,thinking=True)
-        embed=discord.Embed(title="⚠️ DYNASTY • Отработка варна",color=PURPLE,
-                  description="**Как снять варн:** выполните назначенную отработку, подготовьте скриншот "
-                     "с доказательством и нажмите кнопку ниже. Выберите выдавшего варн, "
-                     "заполните причину и дату. Руководство рассмотрит отчёт; "
-                     "при отказе сообщит причину.\n\n"
-                     "Бот оформляет проверку в Discord, но не удаляет игровой варн автоматически.")
+        embed=warn_panel_embed()
         try:
             msg=await channel.send(embed=embed,view=WarnPanelView(self.bot),
                                    allowed_mentions=discord.AllowedMentions.none())
