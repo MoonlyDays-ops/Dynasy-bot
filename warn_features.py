@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import sqlite3
 import re
 from datetime import datetime, timezone
 
@@ -31,10 +32,10 @@ def authorized(member: discord.Member, cfg) -> bool:
     return bool(roles & {r.id for r in member.roles})
 
 
-async def configure_review_permissions(bot,guild):
+async def configure_review_permissions(bot,guild,selected_channel=None):
     cfg=get_settings(bot.db,guild.id)
-    channel=guild.get_channel(cfg["review_channel_id"]) if cfg["review_channel_id"] else None
-    if not isinstance(channel,discord.TextChannel): return
+    channel=selected_channel or (guild.get_channel(cfg["review_channel_id"]) if cfg["review_channel_id"] else None)
+    if not isinstance(channel,discord.TextChannel): return False
     try:
         await channel.set_permissions(guild.default_role,view_channel=False,
                                       reason="DYNASTY: закрытый канал проверки варнов")
@@ -48,8 +49,10 @@ async def configure_review_permissions(bot,guild):
                 await channel.set_permissions(role,view_channel=True,send_messages=True,
                                               read_message_history=True,
                                               reason="DYNASTY: модераторы варнов")
+        return True
     except discord.HTTPException:
         LOG.exception("Cannot apply warn review channel permissions")
+        return False
 
 
 def safe(s,limit=800):
@@ -274,53 +277,116 @@ class WarnRoleSelect(discord.ui.RoleSelect):
         await respond(i,f"✅ Роли добавлены. Всего: {len(ids)}.")
 
 
-class WarnRoleView(discord.ui.View):
-    def __init__(self,bot,user_id,kind):
-        super().__init__(timeout=600);self.bot=bot;self.user_id=user_id;self.kind=kind
-        self.add_item(WarnRoleSelect(kind))
-    async def interaction_check(self,i):
-        if i.user.id!=self.user_id or not i.user.guild_permissions.administrator:
-            await respond(i,"Только администратор.");return False
+class WarnSettingsSubview(discord.ui.View):
+    """One-step navigation from any WARN settings selector back to WARN menu."""
+
+    def __init__(self, bot, user_id, back_factory):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.user_id = user_id
+        self.back_factory = back_factory
+
+    async def interaction_check(self, interaction):
+        if (interaction.guild is None or interaction.user.id != self.user_id
+                or not isinstance(interaction.user, discord.Member)
+                or not interaction.user.guild_permissions.administrator):
+            await respond(interaction, "Настройки доступны только администратору, открывшему меню.")
+            return False
         return True
-    @discord.ui.button(label="Очистить список",style=discord.ButtonStyle.danger,row=1)
-    async def clear(self,i,_):
-        key="issuer_role_ids" if self.kind=="issuer" else "reviewer_role_ids"
-        old=role_ids(get_settings(self.bot.db,i.guild.id)[key])
-        update_settings(self.bot.db,i.guild.id,**{key:""})
-        if self.kind=="reviewer":
-            cfg=get_settings(self.bot.db,i.guild.id)
-            channel=i.guild.get_channel(cfg["review_channel_id"]) if cfg["review_channel_id"] else None
-            if isinstance(channel,discord.TextChannel):
+
+    @discord.ui.button(label="← Назад к варнам", style=discord.ButtonStyle.secondary, row=4)
+    async def back(self, interaction, _):
+        await interaction.response.edit_message(
+            content=None, embed=warn_admin_embed(self.bot, interaction.guild),
+            view=WarnAdminView(self.bot, self.user_id, self.back_factory),
+        )
+
+
+class WarnRoleView(WarnSettingsSubview):
+    def __init__(self, bot, user_id, kind, back_factory):
+        super().__init__(bot, user_id, back_factory)
+        self.kind = kind
+        self.add_item(WarnRoleSelect(kind))
+
+    @discord.ui.button(label="Очистить список", style=discord.ButtonStyle.danger, row=1)
+    async def clear(self, i, _):
+        key = "issuer_role_ids" if self.kind == "issuer" else "reviewer_role_ids"
+        old = role_ids(get_settings(self.bot.db, i.guild.id)[key])
+        update_settings(self.bot.db, i.guild.id, **{key: ""})
+        if self.kind == "reviewer":
+            cfg = get_settings(self.bot.db, i.guild.id)
+            channel = i.guild.get_channel(cfg["review_channel_id"]) if cfg["review_channel_id"] else None
+            if isinstance(channel, discord.TextChannel):
                 for role_id in old:
-                    role=i.guild.get_role(role_id)
+                    role = i.guild.get_role(role_id)
                     if role:
-                        try:await channel.set_permissions(role,overwrite=None)
-                        except discord.HTTPException:LOG.exception("Failed revoke warn reviewer role")
-        await respond(i,"✅ Список ролей очищен.")
+                        try:
+                            await channel.set_permissions(role, overwrite=None)
+                        except discord.HTTPException:
+                            LOG.exception("Failed revoke warn reviewer role")
+        await respond(i, "✅ Список ролей очищен.")
 
 
 class WarnChannelSelect(discord.ui.ChannelSelect):
-    def __init__(self,kind):
-        super().__init__(placeholder="Выберите "+("канал формы" if kind=="panel" else "закрытый канал проверки"),
-                         channel_types=[discord.ChannelType.text],min_values=1,max_values=1)
-        self.kind=kind
-    async def callback(self,i):
-        c=self.values[0]
-        if not isinstance(c,discord.TextChannel):return await respond(i,"Выберите текстовый канал.")
-        key="panel_channel_id" if self.kind=="panel" else "review_channel_id"
-        update_settings(self.view.bot.db,i.guild.id,**{key:c.id})
-        if self.kind=="review":await configure_review_permissions(self.view.bot,i.guild)
-        await respond(i,f"✅ Канал сохранён: {c.mention}")
+    def __init__(self, kind):
+        super().__init__(
+            placeholder="Выберите " + ("канал формы" if kind == "panel" else "закрытый канал проверки"),
+            channel_types=[discord.ChannelType.text], min_values=1, max_values=1, row=0,
+        )
+        self.kind = kind
+
+    async def callback(self, interaction):
+        # ChannelSelect.values in discord.py 2.7 contains AppCommandChannel,
+        # not necessarily TextChannel. Resolve the real guild channel by ID.
+        guild = interaction.guild
+        if guild is None or not self.values:
+            return await respond(interaction, "Выберите канал Discord-сервера.")
+        channel_id = self.values[0].id
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(channel_id)
+            except discord.HTTPException:
+                LOG.exception("Cannot resolve selected WARN channel %s", channel_id)
+                return await respond(interaction, "❌ Нет доступа к выбранному каналу. Проверьте права бота.")
+        if not isinstance(channel, discord.TextChannel):
+            return await respond(interaction, "❌ Выберите обычный текстовый канал, а не ветку или форум.")
+
+        parent = self.view
+        cfg = get_settings(parent.bot.db, guild.id)
+        other_key = "review_channel_id" if self.kind == "panel" else "panel_channel_id"
+        if cfg[other_key] == channel.id:
+            return await respond(interaction, "❌ Канал формы и закрытый канал проверки должны быть разными. "
+                                 "Выберите другой канал, чтобы не раскрыть отработки всем участникам.")
+
+        key = "panel_channel_id" if self.kind == "panel" else "review_channel_id"
+        previous_id = cfg[key]
+        try:
+            update_settings(parent.bot.db, guild.id, **{key: channel.id})
+        except (sqlite3.Error, ValueError) as exc:
+            LOG.exception("Cannot save WARN channel guild=%s", guild.id)
+            return await respond(interaction, f"❌ Не удалось сохранить канал: {exc}")
+        if self.kind == "review":
+            if not await configure_review_permissions(parent.bot, guild, channel):
+                # Never store a potentially public channel as private moderation.
+                update_settings(parent.bot.db, guild.id, **{key: previous_id})
+                return await respond(interaction,
+                                     "❌ Бот не смог закрыть канал проверки от обычных участников. "
+                                     "Выдайте ему право «Управлять каналами» и повторите выбор.")
+
+        # Replace the selector rather than posting a second ephemeral message.
+        await interaction.response.edit_message(
+            content=f"✅ {'Канал формы' if self.kind == 'panel' else 'Канал проверки'} "
+                    f"сохранён: {channel.mention}. Можно продолжить настройку.",
+            embed=warn_admin_embed(parent.bot, guild),
+            view=WarnAdminView(parent.bot, parent.user_id, parent.back_factory),
+        )
 
 
-class WarnChannelView(discord.ui.View):
-    def __init__(self,bot,uid,kind):
-        super().__init__(timeout=600);self.bot=bot;self.uid=uid
+class WarnChannelView(WarnSettingsSubview):
+    def __init__(self, bot, user_id, kind, back_factory):
+        super().__init__(bot, user_id, back_factory)
         self.add_item(WarnChannelSelect(kind))
-    async def interaction_check(self,i):
-        if i.user.id!=self.uid or not i.user.guild_permissions.administrator:
-            await respond(i,"Нет доступа.");return False
-        return True
 
 
 class WarnPingSelect(discord.ui.RoleSelect):
@@ -330,13 +396,10 @@ class WarnPingSelect(discord.ui.RoleSelect):
         await respond(i,f"✅ Роль уведомления: {self.values[0].mention}")
 
 
-class WarnPingView(discord.ui.View):
-    def __init__(self,bot,uid):
-        super().__init__(timeout=600);self.bot=bot;self.uid=uid;self.add_item(WarnPingSelect())
-    async def interaction_check(self,i):
-        if i.user.id!=self.uid or not i.user.guild_permissions.administrator:
-            await respond(i,"Нет доступа.");return False
-        return True
+class WarnPingView(WarnSettingsSubview):
+    def __init__(self, bot, user_id, back_factory):
+        super().__init__(bot, user_id, back_factory)
+        self.add_item(WarnPingSelect())
 
 
 def warn_admin_embed(bot,guild):
@@ -411,23 +474,23 @@ class WarnAdminView(discord.ui.View):
     @discord.ui.button(label="Канал формы",style=discord.ButtonStyle.primary,row=0)
     async def panel_channel(self,i,_):
         await i.response.edit_message(embed=None,content="Выберите публичный текстовый канал формы варнов.",
-                                      view=WarnChannelView(self.bot,self.user_id,"panel"))
+                                      view=WarnChannelView(self.bot,self.user_id,"panel",self.back_factory))
     @discord.ui.button(label="Канал проверки",style=discord.ButtonStyle.primary,row=0)
     async def review_channel(self,i,_):
         await i.response.edit_message(embed=None,content="Выберите закрытый канал проверки варнов.",
-                                      view=WarnChannelView(self.bot,self.user_id,"review"))
+                                      view=WarnChannelView(self.bot,self.user_id,"review",self.back_factory))
     @discord.ui.button(label="Кто выдаёт",style=discord.ButtonStyle.secondary,row=1)
     async def issuer(self,i,_):
         await i.response.edit_message(embed=None,content="Выберите роли выдавших варны (добавляются к текущим).",
-                                      view=WarnRoleView(self.bot,self.user_id,"issuer"))
+                                      view=WarnRoleView(self.bot,self.user_id,"issuer",self.back_factory))
     @discord.ui.button(label="Кто проверяет",style=discord.ButtonStyle.secondary,row=1)
     async def reviewer(self,i,_):
         await i.response.edit_message(embed=None,content="Выберите роли проверяющих (добавляются к текущим).",
-                                      view=WarnRoleView(self.bot,self.user_id,"reviewer"))
+                                      view=WarnRoleView(self.bot,self.user_id,"reviewer",self.back_factory))
     @discord.ui.button(label="Роль уведомлений",style=discord.ButtonStyle.secondary,row=1)
     async def ping(self,i,_):
         await i.response.edit_message(embed=None,content="Выберите роль для уведомления о новых отработках.",
-                                      view=WarnPingView(self.bot,self.user_id))
+                                      view=WarnPingView(self.bot,self.user_id,self.back_factory))
     @discord.ui.button(label="Опубликовать форму",style=discord.ButtonStyle.success,row=2)
     async def publish(self,i,_):
         cfg=get_settings(self.bot.db,i.guild.id)
@@ -452,4 +515,11 @@ class WarnAdminView(discord.ui.View):
         await respond(i,f"✅ Панель опубликована: {msg.jump_url}")
     @discord.ui.button(label="← Назад",style=discord.ButtonStyle.secondary,row=3)
     async def back(self,i,_):
-        await i.response.edit_message(embed=None,content="⚙️ DYNASTY • Главные настройки",view=self.back_factory())
+        await i.response.edit_message(
+            embed=discord.Embed(
+                title="👑 DYNASTY CONTROL • Miami",
+                description="Выберите раздел настроек ниже. Для перехода в подразделы используйте кнопки.",
+                color=PURPLE,
+            ),
+            content=None, view=self.back_factory(),
+        )

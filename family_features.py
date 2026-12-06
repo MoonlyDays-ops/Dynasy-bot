@@ -1051,16 +1051,35 @@ class CaptLeaderSelect(discord.ui.RoleSelect):
         await reply(i,f"✅ Капт-лидер: {role.mention}. Он может создавать капты, отмечать явку и проверять откаты.")
 
 
-class CaptLeaderSettingsView(discord.ui.View):
-    def __init__(self,bot,owner_id):
-        super().__init__(timeout=600); self.bot=bot; self.owner_id=owner_id
-        self.add_item(CaptLeaderSelect())
+class CaptSettingsSubview(discord.ui.View):
+    """Always offer Back when configuring a capt setting from /menu."""
 
-    async def interaction_check(self,i):
-        if i.user.id!=self.owner_id or not isinstance(i.user,discord.Member) or not i.user.guild_permissions.administrator:
-            await reply(i,"Меню доступно только администратору, который его открыл."); return False
+    def __init__(self, bot, owner_id, back_factory):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.owner_id = owner_id
+        self.back_factory = back_factory
+
+    async def interaction_check(self, interaction):
+        if (interaction.guild is None or interaction.user.id != self.owner_id
+                or not isinstance(interaction.user, discord.Member)
+                or not interaction.user.guild_permissions.administrator):
+            await reply(interaction, "Доступ только администратору, открывшему меню.")
+            return False
         return True
 
+    @discord.ui.button(label="← Назад к каптам", style=discord.ButtonStyle.secondary, row=4)
+    async def back(self, interaction, _):
+        await interaction.response.edit_message(
+            embed=None, content="⚔️ DYNASTY • Настройки капт-состава",
+            view=CaptsAdminView(self.bot, self.owner_id, self.back_factory),
+        )
+
+
+class CaptLeaderSettingsView(CaptSettingsSubview):
+    def __init__(self,bot,owner_id,back_factory):
+        super().__init__(bot,owner_id,back_factory)
+        self.add_item(CaptLeaderSelect())
 
 class CaptAnnouncementRoleSelect(discord.ui.RoleSelect):
     def __init__(self):
@@ -1088,18 +1107,10 @@ class CaptAnnouncementRoleSelect(discord.ui.RoleSelect):
         await reply(i,f"✅ Роль анонсов: {role.mention}. {notice}")
 
 
-class CaptAnnouncementRoleSettingsView(discord.ui.View):
-    def __init__(self,bot,owner_id):
-        super().__init__(timeout=600); self.bot=bot; self.owner_id=owner_id
+class CaptAnnouncementRoleSettingsView(CaptSettingsSubview):
+    def __init__(self,bot,owner_id,back_factory):
+        super().__init__(bot,owner_id,back_factory)
         self.add_item(CaptAnnouncementRoleSelect())
-
-    async def interaction_check(self,i):
-        if (i.user.id != self.owner_id or not isinstance(i.user,discord.Member)
-                or not i.user.guild_permissions.administrator):
-            await reply(i,"Меню доступно только администратору, который его открыл.")
-            return False
-        return True
-
 
 class CaptTimezoneModal(discord.ui.Modal,title="Часовой пояс каптов"):
     timezone=discord.ui.TextInput(label="Название часового пояса (IANA)",
@@ -1129,15 +1140,10 @@ class CaptVoiceSelect(discord.ui.ChannelSelect):
         await reply(i,f"✅ Канал сбора: {channel.mention}. Бот укажет его в напоминаниях.")
 
 
-class CaptVoiceSettingsView(discord.ui.View):
-    def __init__(self,bot,owner_id):
-        super().__init__(timeout=600); self.bot=bot; self.owner_id=owner_id
+class CaptVoiceSettingsView(CaptSettingsSubview):
+    def __init__(self,bot,owner_id,back_factory):
+        super().__init__(bot,owner_id,back_factory)
         self.add_item(CaptVoiceSelect())
-    async def interaction_check(self,i):
-        if i.user.id!=self.owner_id or not isinstance(i.user,discord.Member) or not i.user.guild_permissions.administrator:
-            await reply(i,"Недостаточно прав"); return False
-        return True
-
 
 class CaptPriorityRoleSelect(discord.ui.RoleSelect):
     def __init__(self):
@@ -1151,14 +1157,10 @@ class CaptPriorityRoleSelect(discord.ui.RoleSelect):
         v.bot.db.set_capt_settings(i.guild.id,priority_role_ids=",".join(map(str,sorted(current))))
         await reply(i,f"✅ Список приоритетных ролей: {len(current)}. Новые роли добавлены, предыдущие сохранены.")
 
-class CaptPrioritySettingsView(discord.ui.View):
-    def __init__(self,bot,owner_id):
-        super().__init__(timeout=600);self.bot=bot;self.owner_id=owner_id
+class CaptPrioritySettingsView(CaptSettingsSubview):
+    def __init__(self,bot,owner_id,back_factory):
+        super().__init__(bot,owner_id,back_factory)
         self.add_item(CaptPriorityRoleSelect())
-    async def interaction_check(self,i):
-        if i.guild is None or i.user.id!=self.owner_id or not i.user.guild_permissions.administrator:
-            await reply(i,"Доступ только администратору.");return False
-        return True
     @discord.ui.button(label="Сбросить список ролей",style=discord.ButtonStyle.danger,row=1)
     async def clear(self,i,_):
         self.bot.db.set_capt_settings(i.guild.id,priority_role_ids="")
@@ -1236,7 +1238,7 @@ class CaptsAdminView(discord.ui.View):
     @discord.ui.button(label="Роль капитана",style=discord.ButtonStyle.secondary,row=0)
     async def leader(self,i,_):
         await i.response.edit_message(content="Выберите роль руководителя капт-состава.",
-                            view=CaptLeaderSettingsView(self.bot,self.owner_id))
+                            view=CaptLeaderSettingsView(self.bot,self.owner_id,self.back_factory))
 
     @discord.ui.button(label="Часовой пояс",style=discord.ButtonStyle.secondary,row=1)
     async def timezone(self,i,_):
@@ -1245,7 +1247,7 @@ class CaptsAdminView(discord.ui.View):
     @discord.ui.button(label="Канал сбора",style=discord.ButtonStyle.secondary,row=1)
     async def voice(self,i,_):
         await i.response.edit_message(content="Выберите голосовой канал для сбора капт-состава.",
-                            view=CaptVoiceSettingsView(self.bot,self.owner_id))
+                            view=CaptVoiceSettingsView(self.bot,self.owner_id,self.back_factory))
 
     @discord.ui.button(label="Публиковать панель",style=discord.ButtonStyle.primary,row=1)
     async def panel(self,i,_):
@@ -1289,7 +1291,7 @@ class CaptsAdminView(discord.ui.View):
     async def announce_role(self,i,_):
         await i.response.edit_message(
             content="Выберите одну роль, которую бот будет упоминать при публикации нового капта.",
-            view=CaptAnnouncementRoleSettingsView(self.bot,self.owner_id))
+            view=CaptAnnouncementRoleSettingsView(self.bot,self.owner_id,self.back_factory))
 
     @discord.ui.button(label="⭐ Приоритетные роли",style=discord.ButtonStyle.primary,row=3)
     async def priority(self,i,_):
@@ -1298,7 +1300,7 @@ class CaptsAdminView(discord.ui.View):
         await i.response.edit_message(content=f"⭐ Приоритетный состав: {count} ролей. "
                   "Участники с любой из этих ролей попадают в основу при наличии места; "
                   "остальные — только в резерв. Можно добавлять роли партиями.",
-                  view=CaptPrioritySettingsView(self.bot,self.owner_id))
+                  view=CaptPrioritySettingsView(self.bot,self.owner_id,self.back_factory))
 
     @discord.ui.button(label="← Главное меню",style=discord.ButtonStyle.secondary,row=4)
     async def back(self,i,_):
