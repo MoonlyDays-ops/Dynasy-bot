@@ -89,9 +89,11 @@ class WarnModal(discord.ui.Modal):
         super().__init__(title="DYNASTY • Отработка варна",timeout=600)
         self.bot=bot
         self.issuer_id=issuer_id
-        self.reason=discord.ui.TextInput(label="Причина получения варна",max_length=800,
+        # Fields inside discord.ui.Label must NOT set TextInput.label as well.
+        # Discord rejects such a modal with HTTP 400 / code 50035.
+        self.reason=discord.ui.TextInput(max_length=800,
                           style=discord.TextStyle.paragraph)
-        self.when=discord.ui.TextInput(label="Дата получения варна (ДД.ММ.ГГГГ)",
+        self.when=discord.ui.TextInput(
                           placeholder="Например: 05.12.2026",max_length=10,min_length=10)
         self.upload=discord.ui.FileUpload(required=True,min_values=1,max_values=1)
         self.add_item(discord.ui.Label(text="Причина получения варна",component=self.reason))
@@ -140,65 +142,179 @@ class WarnModal(discord.ui.Modal):
         await respond(i,f"✅ Отработка варна #{rid} отправлена на рассмотрение.")
 
 
-class IssuerSearchModal(discord.ui.Modal,title="Найти, кто выдал варн"):
-    query=discord.ui.TextInput(label="Имя или часть ника Discord",required=False,max_length=80,
-                              placeholder="Введите часть имени или оставьте пустым")
-    def __init__(self,picker):
-        super().__init__(timeout=300);self.picker=picker
-    async def on_submit(self,i):
-        self.picker.search=str(self.query.value).strip().casefold()
-        self.picker.page=0
-        self.picker.rebuild()
-        await i.response.edit_message(content="Поиск по именам сотрудников. Выберите выдавшего варн.",view=self.picker)
+class IssuerSearchModal(discord.ui.Modal, title="Поиск выдавшего варн"):
+    """Search with a fresh ephemeral response instead of editing a modal's parent.
+
+    This is especially important when the parent selector was itself ephemeral.
+    """
+
+    query = discord.ui.TextInput(
+        label="Ник, имя Discord или ID сотрудника",
+        required=False,
+        max_length=80,
+        placeholder="Введите часть имени (или оставьте пустым)",
+    )
+
+    def __init__(self, picker):
+        super().__init__(timeout=300)
+        self.picker = picker
+
+    async def on_submit(self, interaction: discord.Interaction):
+        # Respond immediately: building a new list can be slow on large guilds.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        search = str(self.query.value or "").strip().casefold()
+        try:
+            # Never reuse the same View on several messages: each search owns a View.
+            new_picker = IssuerPicker(
+                self.picker.bot, interaction.user.id, self.picker.guild, search=search
+            )
+            count = len(new_picker.issuers())
+            if count:
+                info = (
+                    f"🔎 Найдено сотрудников: **{count}**. Выберите того, кто выдал варн."
+                    if search else f"👥 Доступно сотрудников: **{count}**. Выберите выдавшего варн."
+                )
+            else:
+                info = "❌ Сотрудники не найдены. Проверьте написание имени или сбросьте поиск."
+            await respond(interaction, info, view=new_picker)
+        except Exception:
+            LOG.exception("WARN issuer search failed: guild=%s query=%r", interaction.guild_id, search)
+            await respond(interaction, "Не удалось выполнить поиск. Попробуйте ещё раз или сообщите администрации.")
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        LOG.error("WARN search modal crashed", exc_info=(type(error), error, error.__traceback__))
+        try:
+            await respond(interaction, "Ошибка поиска. Проверьте журнал бота на хостинге.")
+        except discord.HTTPException:
+            LOG.exception("Unable to report search error to user")
 
 
 class IssuerSelect(discord.ui.Select):
-    def __init__(self,view):
-        users=view.issuers()
-        page=users[view.page*25:(view.page+1)*25]
-        super().__init__(placeholder=f"Кто выдал варн • страница {view.page+1}",min_values=1,max_values=1,
-                         options=[discord.SelectOption(label=m.display_name[:90],value=str(m.id),
-                                  description=f"Discord ID: {m.id}") for m in page])
-    async def callback(self,i):
-        view=self.view
-        member=i.guild.get_member(int(self.values[0]))
-        if member is None or member not in view.issuers():
-            return await respond(i,"Выдавший варн больше не доступен для выбора.")
-        await i.response.send_modal(WarnModal(view.bot,member.id))
+    def __init__(self, view):
+        all_members = view.issuers()
+        page_members = all_members[view.page * 25:(view.page + 1) * 25]
+        super().__init__(
+            placeholder=f"Кто выдал варн • страница {view.page + 1}",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=m.display_name[:90],
+                    value=str(m.id),
+                    description=f"Discord ID: {m.id}",
+                )
+                for m in page_members
+            ],
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        picker = self.view
+        member_id = int(self.values[0])
+        # Do not repeatedly sort every guild member in a time-limited callback.
+        member = picker.guild.get_member(member_id)
+        valid_roles = role_ids(get_settings(picker.bot.db, picker.guild.id)["issuer_role_ids"])
+        if (member is None or member.bot or member.id not in picker.visible_ids
+                or not any(role.id in valid_roles for role in member.roles)):
+            return await respond(interaction, "Сотрудник недоступен. Обновите список и попробуйте снова.")
+        # A modal must be the FIRST response to the select interaction.
+        await interaction.response.send_modal(WarnModal(picker.bot, member.id))
 
 
 class IssuerPicker(discord.ui.View):
-    def __init__(self,bot,user_id,guild):
-        super().__init__(timeout=600);self.bot=bot;self.user_id=user_id;self.guild=guild;self.page=0;self.search=""
+    def __init__(self, bot, user_id, guild, *, search=""):
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.user_id = user_id
+        self.guild = guild
+        self.page = 0
+        self.search = search.strip().casefold()
         self.rebuild()
+
     def issuers(self):
-        roles=role_ids(get_settings(self.bot.db,self.guild.id)["issuer_role_ids"])
-        return sorted([m for m in self.guild.members if not m.bot
-                       and any(r.id in roles for r in m.roles)
-                       and (not self.search or self.search in m.display_name.casefold())],
-                      key=lambda m:m.display_name.casefold())
+        roles = role_ids(get_settings(self.bot.db, self.guild.id)["issuer_role_ids"])
+        def matches(member):
+            if not self.search:
+                return True
+            names = (
+                member.display_name,
+                member.name,
+                getattr(member, "global_name", None),
+                getattr(member, "nick", None),
+                str(member.id),
+            )
+            return any(self.search in str(n).casefold() for n in names if n)
+
+        return sorted(
+            [m for m in self.guild.members
+             if not m.bot and any(r.id in roles for r in m.roles) and matches(m)],
+            key=lambda m: (m.display_name.casefold(), m.id),
+        )
+
     def rebuild(self):
-        self.clear_items();rows=self.issuers()
-        if rows:self.add_item(IssuerSelect(self))
-        self.add_item(discord.ui.Button(label="◀",custom_id="warn:page_prev",disabled=self.page<=0,row=1))
-        self.add_item(discord.ui.Button(label="▶",custom_id="warn:page_next",disabled=(self.page+1)*25>=len(rows),row=1))
-        self.children[-2].callback=self.prev
-        self.children[-1].callback=self.next
-        search_button=discord.ui.Button(label="🔎 Найти по имени",style=discord.ButtonStyle.secondary,row=2)
-        search_button.callback=self.search_name
+        self.clear_items()
+        members = self.issuers()
+        self.visible_ids = {m.id for m in members}
+        max_page = max(0, (len(members) - 1) // 25)
+        self.page = min(max(0, self.page), max_page)
+        if members:
+            self.add_item(IssuerSelect(self))
+
+        prev = discord.ui.Button(label="◀ Назад", style=discord.ButtonStyle.secondary,
+                                 disabled=self.page == 0, row=1)
+        prev.callback = self.prev
+        self.add_item(prev)
+        next_button = discord.ui.Button(label="Вперёд ▶", style=discord.ButtonStyle.secondary,
+                                        disabled=(self.page + 1) * 25 >= len(members), row=1)
+        next_button.callback = self.next
+        self.add_item(next_button)
+        search_button = discord.ui.Button(label="🔎 Найти по имени",
+                                          style=discord.ButtonStyle.primary, row=2)
+        search_button.callback = self.search_name
         self.add_item(search_button)
-    async def interaction_check(self,i):
-        if i.user.id!=self.user_id or i.guild!=self.guild:
-            await respond(i,"Это чужая форма.");return False
+        if self.search:
+            reset_button = discord.ui.Button(label="Сбросить поиск",
+                                             style=discord.ButtonStyle.secondary, row=2)
+            reset_button.callback = self.clear_search
+            self.add_item(reset_button)
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id or interaction.guild_id != self.guild.id:
+            await respond(interaction, "Это меню другого участника. Откройте свою форму.")
+            return False
         return True
-    async def search_name(self,i):
-        await i.response.send_modal(IssuerSearchModal(self))
-    async def prev(self,i):
-        self.page=max(0,self.page-1);self.rebuild()
-        await i.response.edit_message(view=self)
-    async def next(self,i):
-        self.page+=1;self.rebuild()
-        await i.response.edit_message(view=self)
+
+    async def search_name(self, interaction: discord.Interaction):
+        # send_modal must be the interaction's initial response (no defer here).
+        await interaction.response.send_modal(IssuerSearchModal(self))
+
+    async def prev(self, interaction: discord.Interaction):
+        self.page = max(0, self.page - 1)
+        self.rebuild()
+        await interaction.response.edit_message(view=self)
+
+    async def next(self, interaction: discord.Interaction):
+        self.page += 1
+        self.rebuild()
+        await interaction.response.edit_message(view=self)
+
+    async def clear_search(self, interaction: discord.Interaction):
+        self.search = ""
+        self.page = 0
+        self.rebuild()
+        await interaction.response.edit_message(
+            content=f"👥 Доступно сотрудников: **{len(self.issuers())}**. Выберите выдавшего варн.",
+            view=self,
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item):
+        LOG.error("WARN issuer selector failed: item=%s user=%s", item, interaction.user.id,
+                  exc_info=(type(error), error, error.__traceback__))
+        try:
+            await respond(interaction, "❌ Ошибка в выборе сотрудника. Откройте форму заново. "
+                                       "Подробности находятся в логах бота.")
+        except discord.HTTPException:
+            LOG.exception("Unable to report issuer selector error")
 
 
 class WarnPanelView(discord.ui.View):
@@ -209,10 +325,35 @@ class WarnPanelView(discord.ui.View):
     async def submit(self,i,_):
         if i.guild is None or not isinstance(i.user,discord.Member):
             return await respond(i,"Недоступно вне сервера.")
-        picker=IssuerPicker(self.bot,i.user.id,i.guild)
-        if not picker.issuers():
-            return await respond(i,"Администрация ещё не назначила роли выдавших варны или участники недоступны.")
-        await respond(i,"Выберите, кто выдал варн. В списке только участники разрешённых ролей.",view=picker)
+        # Acknowledge the interaction before potentially expensive member cache fetching.
+        await i.response.defer(ephemeral=True, thinking=True)
+        if not getattr(i.guild, "chunked", True):
+            try:
+                await asyncio.wait_for(i.guild.chunk(cache=True), timeout=12)
+            except Exception:
+                LOG.warning("WARN issuer member cache refresh failed on guild %s", i.guild.id,
+                            exc_info=True)
+        try:
+            picker = IssuerPicker(self.bot, i.user.id, i.guild)
+            count = len(picker.visible_ids)
+            if not count:
+                return await respond(i, "❌ Не найдены сотрудники с ролями выдавших варны. "
+                                        "Проверьте `/menu` → Отработка варнов → Кто выдаёт, "
+                                        "а также Server Members Intent.")
+            await respond(i, f"👥 Доступно сотрудников: **{count}**. "
+                             "Выберите того, кто выдал варн, или используйте поиск по имени.",
+                          view=picker)
+        except Exception:
+            LOG.exception("Unable to open WARN issuer picker on guild=%s", i.guild.id)
+            await respond(i, "Не удалось открыть список сотрудников. Подробности в логах бота.")
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item):
+        LOG.error("WARN panel failed: item=%s user=%s", item, interaction.user.id,
+                  exc_info=(type(error), error, error.__traceback__))
+        try:
+            await respond(interaction, "Не удалось открыть форму варна. Проверьте логи бота.")
+        except discord.HTTPException:
+            LOG.exception("Cannot report WARN panel error")
 
 
 class RejectReasonModal(discord.ui.Modal,title="DYNASTY • Причина отказа"):
