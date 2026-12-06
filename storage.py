@@ -94,6 +94,8 @@ class Storage(FamilyStorageMixin):
             """CREATE UNIQUE INDEX idx_one_active_application ON applications(guild_id, applicant_id)
                WHERE status IN ('creating', 'pending', 'call_issuing', 'calling', 'processing')"""
         )
+        # Upgrade active interviews from v4-v8: never auto-expire or close them.
+        self.conn.execute("UPDATE applications SET call_deadline=NULL WHERE status IN ('calling','call_issuing')")
         self.conn.commit()
         self.init_family_storage()
 
@@ -212,18 +214,8 @@ class Storage(FamilyStorageMixin):
                 raise ValueError("Сервер ещё не настроен")
 
     def expire_call_without_kick(self, app_id: int, now: int) -> bool:
-        """Atomically close an expired interview application without kicking a member.
-
-        Competes safely against a simultaneous moderator decision or voice arrival.
-        """
-        with self.conn:
-            updated = self.conn.execute(
-                """UPDATE applications SET status = 'rejected', call_result = 'missed',
-                   call_deadline = NULL, reviewer_id = NULL, decided_at = CURRENT_TIMESTAMP
-                   WHERE id = ? AND status = 'calling' AND call_deadline <= ?""",
-                (app_id, now),
-            )
-        return updated.rowcount == 1
+        """Disabled as of v9: a call cannot auto-reject an application."""
+        return False
 
     def application_ping_role_ids(self, guild_id: int) -> list[int]:
         config = self.config(guild_id)
@@ -280,9 +272,9 @@ class Storage(FamilyStorageMixin):
         with self.conn:
             cursor = self.conn.execute(
                 """UPDATE applications SET status = 'call_issuing', call_channel_id = ?,
-                   call_requested_by = ?, call_deadline = ?, call_result = 'waiting'
+                   call_requested_by = ?, call_deadline = NULL, call_result = 'waiting'
                    WHERE id = ? AND status = 'pending'""",
-                (channel_id, requester_id, deadline, app_id),
+                (channel_id, requester_id, app_id),
             )
         return cursor.rowcount == 1
 
@@ -310,19 +302,16 @@ class Storage(FamilyStorageMixin):
                 """UPDATE applications SET status = 'pending', call_result = 'joined',
                    call_deadline = NULL WHERE guild_id = ? AND applicant_id = ?
                    AND status = 'calling' AND call_channel_id = ?
-                   AND call_deadline >= ?""",
-                (guild_id, user_id, channel_id, now),
+                   """,
+                (guild_id, user_id, channel_id),
             )
         if cursor.rowcount:
             return self.active_application(guild_id, user_id)
         return None
 
     def expired_calls(self, now: int):
-        return self.conn.execute(
-            """SELECT * FROM applications WHERE status = 'calling'
-               AND call_deadline IS NOT NULL AND call_deadline <= ?
-               ORDER BY call_deadline LIMIT 30""", (now,),
-        ).fetchall()
+        """No expiry timer in v9 (compatibility method)."""
+        return []
 
     def claim_application(self, app_id: int) -> bool:
         with self.conn:
@@ -336,7 +325,7 @@ class Storage(FamilyStorageMixin):
         with self.conn:
             self.conn.execute(
                 """UPDATE applications SET status = CASE
-                   WHEN call_result = 'waiting' AND call_deadline IS NOT NULL
+                   WHEN call_result = 'waiting'
                    THEN 'calling' ELSE 'pending' END
                    WHERE id = ? AND status = 'processing'""", (app_id,),
             )
@@ -381,7 +370,7 @@ class Storage(FamilyStorageMixin):
         with self.conn:
             self.conn.execute(
                 """UPDATE applications SET status = CASE
-                   WHEN call_result = 'waiting' AND call_deadline IS NOT NULL
+                   WHEN call_result = 'waiting'
                    THEN 'calling' ELSE 'pending' END WHERE status = 'processing'"""
             )
             self.conn.execute("DELETE FROM applications WHERE status = 'creating'")

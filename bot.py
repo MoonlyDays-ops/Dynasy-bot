@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 from storage import Storage
 import family_features
+import warn_features
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -192,19 +193,19 @@ async def send_application_dm(user: discord.abc.User, *, app_id: int, guild_name
         title = "📞 Вас вызвали на обзвон"
         channel_text = call_channel.mention if call_channel else "голосовой канал обзвона"
         body = (f"Ваша заявка №{app_id} на сервер **{guild_name}**: "
-                f"зайдите в {channel_text} в течение **5 минут**, "
-                "иначе заявка будет автоматически отклонена, но вы останетесь на сервере.")
+                f"зайдите в {channel_text} для обзвона. "
+                "Ограничения по времени нет; заявка остаётся открытой до решения модератора.")
         color = discord.Color.orange()
     elif status == "arrived":
         title = "✅ Явка на обзвон зафиксирована"
         body = (f"Вы вошли в канал обзвона по заявке №{app_id} на сервере **{guild_name}**. "
-                "Автоматическое отклонение отменено, ожидайте решения модератора.")
+                "Заявка остаётся открытой до решения модератора.")
         color = discord.Color.green()
     elif status == "missed_call":
-        title = "⌛ Заявка отклонена: неявка на обзвон"
-        body = (f"Вы не вошли в канал обзвона по заявке №{app_id} на сервере **{guild_name}** "
-                "за отведённые 5 минут. Заявка закрыта, но **вы остались на сервере**. "
-                "Для новой заявки воспользуйтесь панелью подачи заявок.")
+        # Retained only to format historic records; no new timeout is possible.
+        title = "⌛ Историческая заявка: неявка на обзвон"
+        body = (f"В предыдущей версии система автоматически закрыла заявку №{app_id} "
+                f"на сервере **{guild_name}**. В текущей версии таймер отключён.")
         color = discord.Color.orange()
     elif status == "accepted":
         title = "✅ Заявка одобрена"
@@ -256,9 +257,9 @@ def application_audit_embed(entry, *, event: str, actor_id: int | None = None,
     if entry['call_channel_id']:
         embed.add_field(name="Канал обзвона", value=f"<#{entry['call_channel_id']}>", inline=True)
     if entry['call_result']:
-        outcomes = {"waiting": "Ожидается", "joined": "Прибыл вовремя",
-                    "missed": "Не прибыл за 5 минут", "failed": "Ошибка вызова",
-                    "timeout_failed": "Ошибка автоотказа"}
+        outcomes = {"waiting": "Ожидает обзвона (без таймера)", "joined": "Прибыл на обзвон",
+                    "missed": "Неявка (старая версия)", "failed": "Ошибка вызова",
+                    "timeout_failed": "Ошибка старого таймера"}
         embed.add_field(name="Обзвон", value=outcomes.get(entry['call_result'], entry['call_result']), inline=True)
     if note:
         embed.add_field(name="Примечание", value=safe_embed_value(note), inline=False)
@@ -637,7 +638,7 @@ class ReviewView(discord.ui.View):
             return await say(interaction, "У кандидата нет доступа к голосовому каналу обзвона.")
         if entry["status"] != "pending":
             return await say(interaction, "Обзвон уже назначен или заявка находится на рассмотрении.")
-        deadline = int(time.time()) + 300
+        deadline = None  # Interview remains active until a moderator decides.
         if not self.bot.db.start_call(entry["id"], channel.id, interaction.user.id, deadline):
             return await say(interaction, "Статус заявки изменился. Повторите действие при необходимости.")
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -648,9 +649,9 @@ class ReviewView(discord.ui.View):
             await thread.add_user(applicant)
             await thread.send(
                 content=(f"{applicant.mention}, **вас вызвали на обзвон!**\n"
-                         f"Зайдите в голосовой канал {channel.mention} в течение **5 минут** "
-                         "(<t:" + str(deadline) + ":R>), иначе ваша заявка будет отклонена "
-                         "— без исключения с сервера."),
+                         f"Присоединитесь к голосовому каналу {channel.mention} "
+                         "для прохождения обзвона. **Ограничения по времени нет.** "
+                         "Ваша заявка останется открытой до решения модератора."),
                 allowed_mentions=discord.AllowedMentions(everyone=False, roles=False,
                                                           users=[applicant], replied_user=False),
             )
@@ -667,13 +668,13 @@ class ReviewView(discord.ui.View):
         await write_application_log(
             self.bot, guild, self.bot.db.application_by_id(entry["id"]),
             event="called", actor_id=interaction.user.id, dm_sent=dm_sent,
-            note=f"Время истечения: <t:{deadline}:F>",
+            note="Без ограничения времени; решение только модератором",
         )
         # If already in the designated channel, immediately count this as attendance.
         if applicant.voice and applicant.voice.channel and applicant.voice.channel.id == channel.id:
             await self.bot.record_call_arrival(guild, applicant, channel)
         await say(interaction, f"📞 Кандидат добавлен в ветку и вызван в {channel.mention}. "
-                  "При отсутствии в канале через 5 минут заявка будет отклонена без кика.")
+                  "Заявка останется открытой до решения модератора. Таймер отключён.")
 
 
 class RoomModal(discord.ui.Modal):
@@ -929,13 +930,16 @@ class ApprovalVoiceBot(commands.Bot):
     async def setup_hook(self):
         # Release operations left half-finished by a crashed previous process.
         self.db.recover_incomplete_operations()
+        warn_features.init_warn_storage(self.db)
         # These views work even for messages that were sent before the last restart.
         self.add_view(ApplicationPanelView(self))
         self.add_view(ReviewView(self))
         self.add_view(VoiceControlView(self))
         family_features.register_persistent_views(self)
+        self.add_view(warn_features.WarnPanelView(self))
+        self.add_view(warn_features.WarnReviewView(self))
         self._capt_task = asyncio.create_task(family_features.capt_reminder_loop(self), name="capt-reminders")
-        self._call_task = asyncio.create_task(self.call_timeout_loop(), name="application-call-timeouts")
+        # Calls no longer expire automatically. Keep existing application records open.
         if GUILD_ID:
             guild = discord.Object(id=GUILD_ID)
             self.tree.copy_global_to(guild=guild)
@@ -947,6 +951,11 @@ class ApprovalVoiceBot(commands.Bot):
 
     async def on_ready(self):
         LOG.info("Bot logged in as %s (%s)", self.user, self.user.id if self.user else "?")
+        if not hasattr(self, "_capt_voice_task"):
+            self._capt_voice_task = asyncio.create_task(family_features.capt_voice_snapshot_loop(self), name="capt-voice-attendance")
+        if not getattr(self,"_capt_cards_refreshed",False):
+            self._capt_cards_refreshed=True
+            asyncio.create_task(family_features.refresh_active_capt_cards(self),name="capt-card-upgrade")
         if not self._rooms_reconciled:
             self._rooms_reconciled = True
             await self.clean_rooms_after_restart()
@@ -1015,8 +1024,8 @@ class ApprovalVoiceBot(commands.Bot):
             thread = guild.get_thread(entry["thread_id"]) or await guild.fetch_channel(entry["thread_id"])
             if isinstance(thread, discord.Thread):
                 await thread.send(
-                    f"✅ {member.mention} прибыл на обзвон в {channel.mention} вовремя. "
-                    "Автоматическое отклонение отменено. Ожидается решение администрации.",
+                    f"✅ {member.mention} прибыл на обзвон в {channel.mention}. "
+                    "Заявка остаётся открытой до решения администрации.",
                     allowed_mentions=discord.AllowedMentions(everyone=False, roles=False,
                                                               users=[member], replied_user=False),
                 )
@@ -1026,70 +1035,6 @@ class ApprovalVoiceBot(commands.Bot):
                                     actor_id=entry["call_requested_by"])
         await send_application_dm(member, app_id=entry["id"], guild_name=guild.name,
                                   status="arrived")
-
-    async def call_timeout_loop(self):
-        await self.wait_until_ready()
-        while not self.is_closed():
-            try:
-                now = int(time.time())
-                for entry in self.db.expired_calls(now):
-                    await self.process_expired_call(entry)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                LOG.exception("Error checking application call deadlines")
-            await asyncio.sleep(10)
-
-    async def process_expired_call(self, entry):
-        guild = self.get_guild(entry["guild_id"])
-        if guild is None or guild.unavailable:
-            # Wait until we can verify membership instead of guessing.
-            return
-        applicant = await get_member(guild, entry["applicant_id"])
-        if (applicant is not None and applicant.voice and applicant.voice.channel and
-                applicant.voice.channel.id == entry["call_channel_id"]):
-            # If the candidate is in the required voice channel, err on their side
-            # in case a gateway event was lost. Do not auto-reject them.
-            saved = self.db.mark_call_joined(guild.id, applicant.id,
-                                             entry["call_channel_id"], entry["call_deadline"])
-            if saved:
-                await write_application_log(self, guild, saved, event="arrived",
-                                            actor_id=entry["call_requested_by"],
-                                            note="Подключение подтверждено при проверке таймера")
-            return
-        # A deleted interview channel must never trigger an unfair rejection.
-        call_channel = guild.get_channel(entry["call_channel_id"])
-        if not isinstance(call_channel, discord.VoiceChannel):
-            if self.db.claim_application(entry["id"]):
-                self.db.mark_call_timeout_failed(entry["id"])
-                await write_application_log(
-                    self, guild, self.db.application_by_id(entry["id"]),
-                    event="timeout_failed", note="Канал обзвона удалён: нужна ручная проверка",
-                )
-            return
-        # The timer only rejects the application. It NEVER removes a guild member.
-        # A single SQLite transition prevents races with a moderator or voice arrival.
-        if not self.db.expire_call_without_kick(entry["id"], int(time.time())):
-            return
-        refreshed = self.db.application_by_id(entry["id"])
-        applicant_user = applicant
-        if applicant_user is None:
-            try:
-                applicant_user = await self.fetch_user(entry["applicant_id"])
-            except discord.HTTPException:
-                applicant_user = None
-        dm_sent = False
-        if applicant_user is not None:
-            dm_sent = await send_application_dm(
-                applicant_user, app_id=entry["id"], guild_name=guild.name,
-                status="missed_call", direction=entry["direction"],
-            )
-        await write_application_log(self, guild, refreshed, event="missed_call",
-                                    dm_sent=dm_sent,
-                                    note="Неявка за 5 минут: заявка закрыта БЕЗ исключения с сервера")
-        await safely_delete_application_thread(self, guild, refreshed,
-                                               "Неявка на обзвон — без исключения")
-        LOG.info("Application %s auto-rejected without kick after call timeout", entry["id"])
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
         if isinstance(channel, discord.VoiceChannel):
@@ -1105,6 +1050,7 @@ class ApprovalVoiceBot(commands.Bot):
             return
         if isinstance(after.channel, discord.VoiceChannel):
             await self.record_call_arrival(member.guild, member, after.channel)
+            await family_features.record_capt_voice_join(self, member, after.channel)
         settings = self.db.config(member.guild.id)
         if settings is None:
             return
@@ -1246,6 +1192,26 @@ def config_overview(bot: "ApprovalVoiceBot", guild: discord.Guild) -> str:
             "Выберите раздел ниже. Повторная публикация не затрагивает другие панели.")
 
 
+def admin_home_embed(bot: "ApprovalVoiceBot", guild: discord.Guild) -> discord.Embed:
+    cfg=bot.db.config(guild.id)
+    em=discord.Embed(title="👑 DYNASTY CONTROL  •  Miami",
+                     description="**Центр управления семьёй**\n"
+                      "Настройка заявок, капт-состава, голосовых комнат и отработки варнов.\n"
+                      "Доступ к меню — только администраторам сервера.",
+                     color=discord.Color.from_rgb(109,88,179))
+    em.add_field(name="📨 Заявки", value="✅ Настроены" if cfg else "⚠️ Первичная настройка",inline=True)
+    em.add_field(name="⚔️ Капты", value="✅ Доступны" if bot.db.capt_settings(guild.id)["channel_id"] else "⚠️ Не настроены",inline=True)
+    import warn_features
+    w=warn_features.get_settings(bot.db,guild.id)
+    em.add_field(name="⚠️ Варны", value="✅ Панель готова" if w["panel_channel_id"] and w["review_channel_id"] else "⚠️ Настройка",inline=True)
+    em.add_field(name="📌 Действия",value=("**Роли и обзвоны** — верхние кнопки\n"
+                  "**Публикация** — обновить только нужную панель\n"
+                  "**Капт-состав** — роли, время, каналы, отчёты\n"
+                  "**Отработка варнов** — правила и рассмотрение"),inline=False)
+    em.set_footer(text="DYNASTY FAMILY • Настройки сохраняются отдельно для каждого Discord-сервера")
+    return em
+
+
 class AdminOnlyView(discord.ui.View):
     def __init__(self, bot: "ApprovalVoiceBot", user_id: int):
         super().__init__(timeout=600)
@@ -1263,7 +1229,7 @@ class AdminOnlyView(discord.ui.View):
     @discord.ui.button(label="← В меню", style=discord.ButtonStyle.secondary, row=4)
     async def back(self, interaction: discord.Interaction, _: discord.ui.Button):
         await interaction.response.edit_message(
-            content=config_overview(self.bot, interaction.guild),
+            content=None, embed=admin_home_embed(self.bot, interaction.guild),
             view=AdminHomeView(self.bot, self.user_id),
         )
 
@@ -1434,7 +1400,7 @@ class MenuChannelSelect(discord.ui.ChannelSelect):
             return await say(interaction, f"❌ Ошибка базы: {exc}")
         await interaction.response.edit_message(
             content=f"✅ Канал обзвона сохранён: {selected.mention}.\n"
-                    "Через 5 минут без явки заявка будет отклонена **БЕЗ кика**.",
+                    "Ограничения по времени нет. Заявка останется открытой.",
             view=AdminHomeView(parent.bot, parent.user_id),
         )
 
@@ -1750,7 +1716,7 @@ class AdminHomeView(AdminOnlyView):
 
     async def switch(self, interaction: discord.Interaction, title: str,
                      view: AdminOnlyView):
-        await interaction.response.edit_message(content=title, view=view)
+        await interaction.response.edit_message(content=title, embed=None, view=view)
 
     @discord.ui.button(label="⚙️ Первичная настройка", style=discord.ButtonStyle.primary, row=0)
     async def setup(self, i: discord.Interaction, _: discord.ui.Button):
@@ -1776,7 +1742,7 @@ class AdminHomeView(AdminOnlyView):
 
     @discord.ui.button(label="📞 Канал обзвона", style=discord.ButtonStyle.secondary, row=1)
     async def call(self, i: discord.Interaction, _: discord.ui.Button):
-        await self.switch(i, "Выберите голосовой канал, куда нужно прийти за пять минут.",
+        await self.switch(i, "Выберите голосовой канал для обзвона; срок не ограничен.",
                           AdminCallChannelView(self.bot, self.user_id))
 
     @discord.ui.button(label="🔔 Упоминания", style=discord.ButtonStyle.secondary, row=1)
@@ -1805,9 +1771,16 @@ class AdminHomeView(AdminOnlyView):
             ),
         )
 
+    @discord.ui.button(label="⚠️ Отработка варнов", style=discord.ButtonStyle.primary, row=2)
+    async def warn_menu(self, i: discord.Interaction, _: discord.ui.Button):
+        import warn_features
+        await i.response.edit_message(embed=warn_features.warn_admin_embed(self.bot, i.guild),
+                                      content=None, view=warn_features.WarnAdminView(self.bot, self.user_id,
+                                          lambda: AdminHomeView(self.bot,self.user_id)))
+
     @discord.ui.button(label="🔄 Обновить статус", style=discord.ButtonStyle.secondary, row=2)
     async def status(self, i: discord.Interaction, _: discord.ui.Button):
-        await i.response.edit_message(content=config_overview(self.bot, i.guild), view=self)
+        await i.response.edit_message(content=None,embed=admin_home_embed(self.bot,i.guild), view=self)
 
 
 
@@ -1996,7 +1969,7 @@ async def set_application_ping_roles(interaction: discord.Interaction, roles: st
 
 
 @bot.tree.command(name="set_application_call_channel", description="Выбрать голосовой канал для обзвона кандидатов")
-@app_commands.describe(channel="Голосовой канал, куда кандидат должен зайти за 5 минут")
+@app_commands.describe(channel="Голосовой канал для обзвона без ограничения времени")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
@@ -2013,7 +1986,7 @@ async def set_application_call_channel(interaction: discord.Interaction, channel
         LOG.exception("Could not configure application call channel")
         return await say(interaction, f"❌ Не удалось настроить обзвон и доступ к веткам: {exc}")
     await say(interaction, f"✅ Голосовой канал обзвона: {channel.mention}. "
-              "После вызова кандидату даётся 5 минут на вход.")
+              "Ограничения по времени нет; заявку закрывает только модератор.")
 
 
 @bot.tree.command(name="set_application_common_role", description="Общая роль каждому одобренному кандидату")
@@ -2128,7 +2101,7 @@ async def menu(interaction: discord.Interaction):
     if guild is None or not isinstance(interaction.user, discord.Member):
         return await say(interaction, "Команда доступна только администраторам сервера.")
     await interaction.response.send_message(
-        config_overview(bot, guild),
+        embed=admin_home_embed(bot,guild),
         view=AdminHomeView(bot, interaction.user.id), ephemeral=True,
     )
 

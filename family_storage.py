@@ -30,6 +30,7 @@ class FamilyStorageMixin:
                     clips_channel_id INTEGER,
                     leader_role_id INTEGER,
                     announce_role_id INTEGER,
+                    priority_role_ids TEXT NOT NULL DEFAULT '',
                     voice_channel_id INTEGER,
                     hub_message_id INTEGER,
                     timezone TEXT NOT NULL DEFAULT 'Europe/Moscow'
@@ -57,6 +58,7 @@ class FamilyStorageMixin:
                     user_id INTEGER NOT NULL,
                     choice TEXT NOT NULL CHECK(choice IN ('main','reserve','declined')),
                     attended INTEGER CHECK(attended IN (0,1) OR attended IS NULL),
+                    has_priority INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE (event_id, user_id)
                 );
@@ -91,6 +93,11 @@ class FamilyStorageMixin:
             columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(capt_settings)")}
             if "announce_role_id" not in columns:
                 self.conn.execute("ALTER TABLE capt_settings ADD COLUMN announce_role_id INTEGER")
+            if "priority_role_ids" not in columns:
+                self.conn.execute("ALTER TABLE capt_settings ADD COLUMN priority_role_ids TEXT NOT NULL DEFAULT ''")
+            signup_columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(capt_signups)")}
+            if "has_priority" not in signup_columns:
+                self.conn.execute("ALTER TABLE capt_signups ADD COLUMN has_priority INTEGER NOT NULL DEFAULT 0")
 
     # --- Per-server capt configuration ------------------------------------
     def capt_settings(self, guild_id: int):
@@ -100,7 +107,7 @@ class FamilyStorageMixin:
 
     def set_capt_settings(self, guild_id: int, **values):
         allowed = {"channel_id", "log_channel_id", "clips_channel_id",
-                   "leader_role_id", "announce_role_id", "voice_channel_id", "hub_message_id", "timezone"}
+                   "leader_role_id", "announce_role_id", "priority_role_ids", "voice_channel_id", "hub_message_id", "timezone"}
         if not values or set(values) - allowed:
             raise ValueError("Неизвестная настройка каптов")
         fields = ", ".join(f"{key}=?" for key in values)
@@ -194,7 +201,7 @@ class FamilyStorageMixin:
         with self.conn:
             self.conn.execute("DELETE FROM capt_events WHERE id=? AND message_id IS NULL", (event_id,))
 
-    def capt_signup(self, event_id: int, user_id: int, choice: str) -> str:
+    def capt_signup(self, event_id: int, user_id: int, choice: str, *, priority: bool = True) -> str:
         """Transactionally limit main roster, auto-promote earliest reserve on vacancy."""
         if choice not in ("main", "reserve", "declined"):
             raise ValueError("Неверная запись")
@@ -205,15 +212,28 @@ class FamilyStorageMixin:
             previous = self.conn.execute("SELECT choice FROM capt_signups WHERE event_id=? AND user_id=?",
                                          (event_id,user_id)).fetchone()
             selected = choice
+            # Only configured priority roles qualify for the main roster.
+            if choice == "main" and not priority:
+                selected = "reserve"
             main_count = self.conn.execute("""SELECT COUNT(*) FROM capt_signups
                 WHERE event_id=? AND choice='main'""", (event_id,)).fetchone()[0]
-            if choice == "main" and main_count >= event["capacity"] and (
+            if selected == "main" and main_count >= event["capacity"] and (
                     previous is None or previous["choice"] != "main"):
-                selected = "reserve"
-            self.conn.execute("""INSERT INTO capt_signups(event_id,user_id,choice,attended)
-                VALUES(?,?,?,NULL) ON CONFLICT(event_id,user_id) DO UPDATE SET
-                choice=excluded.choice, attended=NULL, updated_at=CURRENT_TIMESTAMP""",
-                (event_id,user_id,selected))
+                # Priority participants may replace a non-priority main member.
+                non_priority=self.conn.execute("""SELECT id FROM capt_signups
+                    WHERE event_id=? AND choice='main' AND has_priority=0
+                    ORDER BY id DESC LIMIT 1""",(event_id,)).fetchone()
+                if priority and non_priority:
+                    self.conn.execute("UPDATE capt_signups SET choice='reserve',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                      (non_priority["id"],))
+                else:
+                    selected = "reserve"
+            self.conn.execute("""INSERT INTO capt_signups(event_id,user_id,choice,attended,has_priority)
+                VALUES(?,?,?,NULL,?) ON CONFLICT(event_id,user_id) DO UPDATE SET
+                choice=excluded.choice, has_priority=excluded.has_priority,
+                attended=CASE WHEN capt_signups.attended=1 THEN 1 ELSE NULL END,
+                updated_at=CURRENT_TIMESTAMP""",
+                (event_id,user_id,selected,int(priority)))
             if previous is not None and previous["choice"] == "main" and selected != "main":
                 self._promote_reserve(event_id, exclude_user_id=user_id)
         return selected
@@ -222,7 +242,7 @@ class FamilyStorageMixin:
         # A player voluntarily moving from main to reserve must NOT immediately
         # jump back ahead of members who have been on the waiting list longer.
         row = self.conn.execute("""SELECT id FROM capt_signups
-            WHERE event_id=? AND choice='reserve' AND user_id != ?
+            WHERE event_id=? AND choice='reserve' AND has_priority=1 AND user_id != ?
             ORDER BY id LIMIT 1""", (event_id,exclude_user_id)).fetchone()
         if row:
             self.conn.execute("UPDATE capt_signups SET choice='main',updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -234,6 +254,32 @@ class FamilyStorageMixin:
                 ORDER BY id""", (event_id,choice)).fetchall()
         return self.conn.execute("SELECT * FROM capt_signups WHERE event_id=? ORDER BY id",
                                  (event_id,)).fetchall()
+
+
+    def move_capt(self, event_id: int, timestamp: int) -> bool:
+        if timestamp <= int(time.time()):
+            raise ValueError("Новое время должно быть в будущем")
+        with self.conn:
+            row = self.conn.execute("UPDATE capt_events SET scheduled_at=? WHERE id=? AND status='scheduled'",
+                                    (timestamp,event_id))
+            if row.rowcount:
+                self.conn.execute("DELETE FROM capt_reminders WHERE event_id=?",(event_id,))
+        return bool(row.rowcount)
+
+    def scheduled_capts_for_voice(self, guild_id: int, now: int):
+        # Arrival is counted from 30 minutes before start until finishing.
+        return self.conn.execute("""SELECT * FROM capt_events WHERE guild_id=? AND status='scheduled'
+            AND scheduled_at <= ? AND scheduled_at >= ?""",
+            (guild_id,now+1800,now-6*3600)).fetchall()
+
+    def record_voice_presence(self, event_id: int, user_ids: list[int]) -> int:
+        if not user_ids: return 0
+        with self.conn:
+            placeholders=",".join("?" for _ in user_ids)
+            row=self.conn.execute(f"""UPDATE capt_signups SET attended=1
+              WHERE event_id=? AND choice IN ('main','reserve') AND user_id IN ({placeholders})
+              AND (attended IS NULL OR attended=0)""",(event_id,*user_ids))
+        return row.rowcount
 
     def capt_set_attendance(self, event_id: int, user_ids: list[int], attended: bool) -> int:
         if not user_ids or len(user_ids) > 25:

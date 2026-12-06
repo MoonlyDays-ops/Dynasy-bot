@@ -132,6 +132,11 @@ def event_embed(bot, event) -> discord.Embed:
     status = {"scheduled":"🟢 Запись открыта", "finished":"✅ Завершён", "cancelled":"⛔ Отменён"}[event["status"]]
     if event["result"]:
         status += " • " + {"win":"Победа", "loss":"Поражение", "draw":"Ничья"}[event["result"]]
+    palette = (discord.Color.orange() if event["status"] == "scheduled"
+               else discord.Color.green() if event["result"] == "win"
+               else discord.Color.red() if event["result"] == "loss"
+               else discord.Color.gold() if event["result"] == "draw"
+               else discord.Color.greyple())
     em = discord.Embed(title=f"⚔️ DYNASTY • Капт №{event['id']}",
                        description=(f"**Противник:** {clean(event['opponent'])}\n"
                                     f"**Место:** {clean(event['location'])}\n"
@@ -139,7 +144,7 @@ def event_embed(bot, event) -> discord.Embed:
                                     f"**Время:** <t:{event['scheduled_at']}:F> (<t:{event['scheduled_at']}:R>)\n"
                                     f"**Капт-лидер:** <@{event['created_by']}>\n"
                                     f"**Статус:** {status}"),
-                       color=EMBED_GREEN if event["status"] in ("scheduled", "finished") else discord.Color.greyple())
+                       color=palette)
     main_list = ", ".join(f"<@{r['user_id']}>" for r in mains[:16]) or "Пока никого"
     reserve_list = ", ".join(f"<@{r['user_id']}>" for r in reserve[:12]) or "Пусто"
     em.add_field(name="🟩 Заполнение основного состава",
@@ -155,7 +160,7 @@ def event_embed(bot, event) -> discord.Embed:
             em.add_field(name="Запись", value=event["replay_url"][:1000],inline=False)
         if event["notes"]:
             em.add_field(name="Комментарий", value=clean(event["notes"]),inline=False)
-    em.set_footer(text="Кнопки регистрации • Результат и явка подтверждаются капитаном")
+    em.set_footer(text="Явка фиксируется автоматически при подключении к голосовому каналу сбора")
     return em
 
 
@@ -419,7 +424,7 @@ class CaptScheduleNav(discord.ui.Button):
 class CaptScheduleConfirm(discord.ui.Button):
     def __init__(self, picker: "CaptScheduleView"):
         self.picker = picker
-        super().__init__(label="✅ Опубликовать капт", style=discord.ButtonStyle.success, row=3)
+        super().__init__(label="✅ Подтвердить время" if picker.edit_event_id else "✅ Опубликовать капт", style=discord.ButtonStyle.success, row=3)
 
     async def callback(self, i: discord.Interaction):
         picker = self.picker
@@ -435,7 +440,23 @@ class CaptScheduleConfirm(discord.ui.Button):
         # rather than a button that seems to do nothing during the network request.
         await i.response.edit_message(content="⏳ Публикую капт в канал...", view=None)
         try:
-            event_id, channel = await publish_new_capt(picker.bot, i, picker.details, timestamp)
+            if picker.edit_event_id:
+                if not picker.bot.db.move_capt(picker.edit_event_id,timestamp):
+                    raise ValueError("Капт уже завершён или отменён")
+                event_id=picker.edit_event_id
+                await redraw_event(picker.bot,i.guild,event_id)
+                await capt_log(picker.bot,i.guild,"Перенос капта",
+                               f"Капт #{event_id} перенесён на <t:{timestamp}:F> • <@{i.user.id}>")
+                event=picker.bot.db.capt_event(event_id)
+                channel=i.guild.get_channel(event["channel_id"])
+                if isinstance(channel,discord.TextChannel):
+                    try:
+                        await channel.send(f"📅 **Капт #{event_id} перенесён!** Новое время: <t:{timestamp}:F>",
+                                           allowed_mentions=discord.AllowedMentions.none())
+                    except discord.HTTPException:
+                        LOG.warning("Capt moved but notification could not be sent: %s",event_id)
+            else:
+                event_id, channel = await publish_new_capt(picker.bot, i, picker.details, timestamp)
         except Exception as exc:
             LOG.exception("Capt publication failed for guild=%s", i.guild.id if i.guild else None)
             picker.saving = False
@@ -451,7 +472,8 @@ class CaptScheduleConfirm(discord.ui.Button):
                 return
         try:
             await i.edit_original_response(
-                content=f"✅ Капт **#{event_id}** опубликован в {channel.mention} на <t:{timestamp}:F>.",
+                content=f"✅ Капт **#{event_id}** {'перенесён' if picker.edit_event_id else 'опубликован'} "
+                        f"{('в '+channel.mention) if channel else ''} на <t:{timestamp}:F>.",
                 view=None,
             )
         except discord.HTTPException:
@@ -461,8 +483,9 @@ class CaptScheduleConfirm(discord.ui.Button):
 
 class CaptScheduleView(discord.ui.View):
     """User-scoped date/time picker; all responses remain ephemeral."""
-    def __init__(self, bot, owner_id: int, guild_id: int, details: dict):
+    def __init__(self, bot, owner_id: int, guild_id: int, details: dict, edit_event_id: int | None = None):
         super().__init__(timeout=600)
+        self.edit_event_id=edit_event_id
         self.bot = bot
         self.owner_id = owner_id
         self.guild_id = guild_id
@@ -477,6 +500,12 @@ class CaptScheduleView(discord.ui.View):
         self.selected_date = rounded.date()
         self.hour = rounded.hour
         self.minute = rounded.minute
+        if edit_event_id:
+            current=datetime.fromtimestamp(details["scheduled_at"],self.zone)
+            if current > now:
+                self.selected_date=current.date()
+                self.hour=current.hour
+                self.minute=current.minute
         self.page_offset = 0
         self.saving = False
         self.rebuild()
@@ -497,7 +526,7 @@ class CaptScheduleView(discord.ui.View):
                 f"Дата: **{self.selected_date:%d.%m.%Y}** • "
                 f"Время: **{self.hour:02d}:{self.minute:02d}** "
                 f"(`{self.zone.key}`)\n"
-                "Выберите день, час и минуты из списков, затем нажмите «Опубликовать капт». "
+                "Выберите день, час и минуты, затем подтвердите время. "
                 "Для дальних дат используйте кнопки навигации.")
 
     async def interaction_check(self, i: discord.Interaction) -> bool:
@@ -529,6 +558,8 @@ class CaptFinishModal(discord.ui.Modal):
         if not checked_url(link):
             return await reply(i, "❌ Ссылка должна начинаться с https://")
         event = self.bot.db.capt_event(self.event_id)
+        if event and event["guild_id"] == i.guild.id:
+            await capture_voice_presence(self.bot, i.guild, event)
         if not event or event["guild_id"] != i.guild.id or not self.bot.db.finish_capt(
                 self.event_id, self.result_code, link, str(self.comment.value)):
             return await reply(i, "Капт уже завершён или недоступен.")
@@ -748,7 +779,10 @@ class CaptEventView(discord.ui.View):
             return await reply(i,"Записаться могут только участники семьи с ролью Crime/State или общей ролью.")
         before_main={r["user_id"] for r in self.bot.db.capt_signups(event["id"],"main")}
         try:
-            selected=self.bot.db.capt_signup(event["id"],i.user.id,choice)
+            conf=self.bot.db.capt_settings(i.guild.id)
+            priority_ids={int(r) for r in (conf["priority_role_ids"] or "").split(",") if r.isdigit()}
+            priority = bool({role.id for role in i.user.roles} & priority_ids)
+            selected=self.bot.db.capt_signup(event["id"],i.user.id,choice,priority=priority)
         except ValueError as exc:
             return await reply(i,f"❌ {exc}")
         await i.response.defer(ephemeral=True,thinking=True)
@@ -765,7 +799,8 @@ class CaptEventView(discord.ui.View):
         text={"main":"✅ Вы в основном составе.","reserve":"🟡 Вы в резерве.",
               "declined":"❌ Вы не участвуете."}[selected]
         if choice=="main" and selected=="reserve":
-            text="🟡 Основной состав заполнен. Вы автоматически добавлены в резерв."
+            text=("🟡 В резерв: у вас нет роли приоритетного состава." if not priority
+                  else "🟡 Основной состав заполнен. Вы автоматически добавлены в резерв.")
         await reply(i,text)
 
     @discord.ui.button(label="Участвую",style=discord.ButtonStyle.success,
@@ -789,17 +824,6 @@ class CaptEventView(discord.ui.View):
         elif event:
             await reply(i,"Приём откатов по этому капту закрыт.")
 
-    @discord.ui.button(label="Явка",style=discord.ButtonStyle.primary,
-                       custom_id="dynasty:capt:attendance",row=1)
-    async def attendance(self,i,_):
-        event=await self.locate(i)
-        if not event:
-            return
-        if not isinstance(i.user,discord.Member) or not can_manage_capts(self.bot,i.user):
-            return await reply(i,"Только капитаны отмечают явку.")
-        await reply(i,"Выберите записанных участников и отметьте их явку. Можно повторять по 25 человек.",
-                    view=CaptAttendanceView(self.bot,event["id"],i.user.id))
-
     @discord.ui.button(label="Завершить",style=discord.ButtonStyle.success,
                        custom_id="dynasty:capt:finish",row=1)
     async def finish(self,i,_):
@@ -809,6 +833,16 @@ class CaptEventView(discord.ui.View):
                         view=CaptFinishChoiceView(self.bot, event["id"], i.user.id))
         elif event:
             await reply(i,"Нет прав или капт уже закрыт.")
+
+    @discord.ui.button(label="Перенести время", style=discord.ButtonStyle.primary,
+                       custom_id="dynasty:capt:reschedule", row=2)
+    async def reschedule(self, i, _):
+        event = await self.locate(i)
+        if event is None: return
+        if event["status"] != "scheduled" or not isinstance(i.user,discord.Member) or not can_manage_capts(self.bot,i.user):
+            return await reply(i,"Только капитан может перенести открытый капт.")
+        picker = CaptScheduleView(self.bot,i.user.id,i.guild.id,dict(event),edit_event_id=event["id"])
+        await reply(i,picker.summary(),view=picker)
 
     @discord.ui.button(label="Полный состав",style=discord.ButtonStyle.secondary,
                        custom_id="dynasty:capt:roster",row=1)
@@ -1105,6 +1139,71 @@ class CaptVoiceSettingsView(discord.ui.View):
         return True
 
 
+class CaptPriorityRoleSelect(discord.ui.RoleSelect):
+    def __init__(self):
+        super().__init__(placeholder="Добавить роли приоритетного состава (до 25 за раз)",
+                         min_values=1,max_values=25,row=0)
+    async def callback(self,i):
+        v=self.view
+        current={int(x) for x in (v.bot.db.capt_settings(i.guild.id)["priority_role_ids"] or "").split(",") if x.isdigit()}
+        current.update(role.id for role in self.values)
+        if len(current)>100: return await reply(i,"Максимум 100 приоритетных ролей.")
+        v.bot.db.set_capt_settings(i.guild.id,priority_role_ids=",".join(map(str,sorted(current))))
+        await reply(i,f"✅ Список приоритетных ролей: {len(current)}. Новые роли добавлены, предыдущие сохранены.")
+
+class CaptPrioritySettingsView(discord.ui.View):
+    def __init__(self,bot,owner_id):
+        super().__init__(timeout=600);self.bot=bot;self.owner_id=owner_id
+        self.add_item(CaptPriorityRoleSelect())
+    async def interaction_check(self,i):
+        if i.guild is None or i.user.id!=self.owner_id or not i.user.guild_permissions.administrator:
+            await reply(i,"Доступ только администратору.");return False
+        return True
+    @discord.ui.button(label="Сбросить список ролей",style=discord.ButtonStyle.danger,row=1)
+    async def clear(self,i,_):
+        self.bot.db.set_capt_settings(i.guild.id,priority_role_ids="")
+        await reply(i,"✅ Список очищен. Без приоритетных ролей все новые участники идут в резерв.")
+
+async def refresh_active_capt_cards(bot):
+    """Re-publish component layout on existing open capt messages after upgrade."""
+    await bot.wait_until_ready()
+    for guild in bot.guilds:
+        try:
+            for event in bot.db.scheduled_capts(guild.id, limit=100):
+                if event["message_id"]:
+                    await redraw_event(bot,guild,event["id"])
+                    await asyncio.sleep(0.35)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("Could not upgrade capt cards guild=%s",guild.id)
+
+
+async def capture_voice_presence(bot,guild,event):
+    conf=bot.db.capt_settings(guild.id)
+    channel=guild.get_channel(conf["voice_channel_id"]) if conf["voice_channel_id"] else None
+    if not isinstance(channel,discord.VoiceChannel): return 0
+    return bot.db.record_voice_presence(event["id"],[m.id for m in channel.members if not m.bot])
+
+async def record_capt_voice_join(bot,member,channel):
+    conf=bot.db.capt_settings(member.guild.id)
+    if channel.id!=conf["voice_channel_id"]: return
+    now=int(time.time())
+    for event in bot.db.scheduled_capts_for_voice(member.guild.id,now):
+        bot.db.record_voice_presence(event["id"],[member.id])
+
+async def capt_voice_snapshot_loop(bot):
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            now=int(time.time())
+            for guild in bot.guilds:
+                for event in bot.db.scheduled_capts_for_voice(guild.id,now):
+                    await capture_voice_presence(bot,guild,event)
+        except asyncio.CancelledError: raise
+        except Exception: LOG.exception("Automatic capt voice attendance failed")
+        await asyncio.sleep(45)
+
 class CaptsAdminView(discord.ui.View):
     """Nested in the existing /menu; no new admin slash command is needed."""
     def __init__(self,bot,owner_id,back_factory):
@@ -1192,9 +1291,18 @@ class CaptsAdminView(discord.ui.View):
             content="Выберите одну роль, которую бот будет упоминать при публикации нового капта.",
             view=CaptAnnouncementRoleSettingsView(self.bot,self.owner_id))
 
+    @discord.ui.button(label="⭐ Приоритетные роли",style=discord.ButtonStyle.primary,row=3)
+    async def priority(self,i,_):
+        conf=self.bot.db.capt_settings(i.guild.id)
+        count=len([x for x in (conf["priority_role_ids"] or "").split(",") if x])
+        await i.response.edit_message(content=f"⭐ Приоритетный состав: {count} ролей. "
+                  "Участники с любой из этих ролей попадают в основу при наличии места; "
+                  "остальные — только в резерв. Можно добавлять роли партиями.",
+                  view=CaptPrioritySettingsView(self.bot,self.owner_id))
+
     @discord.ui.button(label="← Главное меню",style=discord.ButtonStyle.secondary,row=4)
     async def back(self,i,_):
-        await i.response.edit_message(content="🛠️ DYNASTY • Меню администратора",view=self.back_factory())
+        await i.response.edit_message(content="👑 DYNASTY • Главное меню",view=self.back_factory())
 
 
 async def capt_reminder_loop(bot):
