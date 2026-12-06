@@ -83,17 +83,33 @@ async def respond(i, text, **kwargs):
         await i.response.send_message(text,ephemeral=True,**kwargs)
 
 
+class ModalTextInput(discord.ui.TextInput):
+    """TextInput without the forbidden nested `label` key in discord.py 2.7.1.
+
+    discord.py 2.7.1's low-level components.TextInput.to_dict() *always*
+    emits ``"label": None``. Discord API rejects even that null-valued key
+    when the input is wrapped in discord.ui.Label (error 50035).
+
+    Keep the fix scoped to Label-wrapped inputs in WARN modals. Do not patch
+    the discord.py library or the global TextInput class.
+    """
+
+    def to_component_dict(self):
+        data = super().to_component_dict()
+        data.pop("label", None)
+        return data
+
+
 class WarnModal(discord.ui.Modal):
     """Issuer chosen from role-filtered selector in the preceding UI."""
     def __init__(self,bot,issuer_id:int):
         super().__init__(title="DYNASTY • Отработка варна",timeout=600)
         self.bot=bot
         self.issuer_id=issuer_id
-        # Fields inside discord.ui.Label must NOT set TextInput.label as well.
-        # Discord rejects such a modal with HTTP 400 / code 50035.
-        self.reason=discord.ui.TextInput(max_length=800,
+        # ModalTextInput strips `label` from the actual outgoing JSON payload.
+        self.reason=ModalTextInput(max_length=800,
                           style=discord.TextStyle.paragraph)
-        self.when=discord.ui.TextInput(
+        self.when=ModalTextInput(
                           placeholder="Например: 05.12.2026",max_length=10,min_length=10)
         self.upload=discord.ui.FileUpload(required=True,min_values=1,max_values=1)
         self.add_item(discord.ui.Label(text="Причина получения варна",component=self.reason))
@@ -148,16 +164,18 @@ class IssuerSearchModal(discord.ui.Modal, title="Поиск выдавшего �
     This is especially important when the parent selector was itself ephemeral.
     """
 
-    query = discord.ui.TextInput(
-        label="Ник, имя Discord или ID сотрудника",
-        required=False,
-        max_length=80,
-        placeholder="Введите часть имени (или оставьте пустым)",
-    )
-
     def __init__(self, picker):
         super().__init__(timeout=300)
         self.picker = picker
+        self.query = ModalTextInput(
+            required=False,
+            max_length=80,
+            placeholder="Введите часть имени (или оставьте пустым)",
+        )
+        self.add_item(discord.ui.Label(
+            text="Ник, имя Discord или ID сотрудника",
+            component=self.query,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction):
         # Respond immediately: building a new list can be slow on large guilds.
@@ -357,10 +375,13 @@ class WarnPanelView(discord.ui.View):
 
 
 class RejectReasonModal(discord.ui.Modal,title="DYNASTY • Причина отказа"):
-    reason=discord.ui.TextInput(label="Причина отклонения",style=discord.TextStyle.paragraph,
-                                min_length=3,max_length=600)
     def __init__(self,bot,message_id):
-        super().__init__(timeout=300);self.bot=bot;self.message_id=message_id
+        super().__init__(timeout=300)
+        self.bot=bot
+        self.message_id=message_id
+        self.reason=ModalTextInput(style=discord.TextStyle.paragraph,
+                                   min_length=3,max_length=600)
+        self.add_item(discord.ui.Label(text="Причина отклонения",component=self.reason))
     async def on_submit(self,i):
         await finalize(self.bot,i,self.message_id,"rejected",str(self.reason.value))
 
